@@ -78,6 +78,14 @@ jobs:
             exit 1
           fi
 
+      - name: Check App Check config
+        run: |
+          if [ -f app/src/main/res/values/firebase_applet_config.xml ]; then
+            echo "Found app/src/main/res/values/firebase_applet_config.xml."
+          else
+            echo "::warning::firebase_applet_config.xml not found in repo; standalone APKs may need a Firebase App Check debug token."
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 

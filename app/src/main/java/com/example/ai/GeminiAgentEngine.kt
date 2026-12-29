@@ -22,13 +22,16 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
 
 private const val TAG = "GeminiAgentEngine"
-private const val PRIMARY_TIMEOUT_MS = 18_000L
-private const val FALLBACK_TIMEOUT_MS = 28_000L
+private const val PRIMARY_TIMEOUT_MS = 14_000L
+private const val FALLBACK_TIMEOUT_MS = 26_000L
+private const val TRANSIENT_RETRY_DELAY_MS = 450L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -81,7 +84,8 @@ class GeminiAgentEngine {
     private fun buildConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = actionSchema
-        maxOutputTokens = 2048
+        // maxOutputTokens is shared with internal thinking tokens; 4096 avoids ResponseStoppedException.
+        maxOutputTokens = 4096
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
         }
@@ -104,31 +108,51 @@ class GeminiAgentEngine {
         createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+    internal fun isTransientServerErrorMessage(rawMessage: String): Boolean {
+        val msg = rawMessage.lowercase()
+        if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) return false
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+    }
+
+    internal fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException || e is IOException) return true
         if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+            return isTransientServerErrorMessage(e.message.orEmpty())
         }
         return false
     }
 
-    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Fast primary timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Fast primary transient failure; falling back", e)
+    internal suspend fun <T> runWithRetryAndFallback(
+        primaryAttempt: suspend () -> T,
+        fallbackAttempt: suspend () -> T
+    ): T {
+        // Primary attempt + one quick bounded retry on transient network/503/429 errors
+        for (attempt in 1..2) {
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) { primaryAttempt() }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Fast primary attempt $attempt timed out after ${PRIMARY_TIMEOUT_MS}ms", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Fast primary attempt $attempt hit transient error", e)
+            }
+            if (attempt == 1) {
+                currentCoroutineContext().ensureActive()
+                delay(TRANSIENT_RETRY_DELAY_MS)
+            }
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { fallbackAttempt() }
     }
+
+    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T =
+        runWithRetryAndFallback(
+            primaryAttempt = { block(primaryModel) },
+            fallbackAttempt = { block(fallbackModel) }
+        )
 
     suspend fun planNextAction(
         goal: String,
@@ -187,7 +211,7 @@ class GeminiAgentEngine {
         return parseActionJson(rawJson)
     }
 
-    private fun parseActionJson(rawJson: String): PlannedAction {
+    internal fun parseActionJson(rawJson: String): PlannedAction {
         val json = JSONObject(rawJson)
         return PlannedAction(
             action = ActionType.fromWire(json.getString("action")),
