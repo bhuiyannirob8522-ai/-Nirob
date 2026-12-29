@@ -13,16 +13,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -48,15 +53,21 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +90,8 @@ import com.example.ui.i18n.LocalizedCopy
 import com.example.ui.theme.ActiveGreen
 import com.example.ui.theme.StopRed
 import com.example.ui.theme.SubtleAmber
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun CommandScreen(
@@ -105,13 +118,41 @@ fun CommandScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val listState = rememberLazyListState()
+    val composerBringIntoView = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
+    val imeBottomPx = WindowInsets.ime.getBottom(LocalDensity.current)
+    val imeVisible = imeBottomPx > 0
+    var isInputFocused by remember { mutableStateOf(false) }
     var micDenied by remember { mutableStateOf(false) }
+
+    val composerItemIndex = if (!serviceConnected) 4 else 3
+
+    LaunchedEffect(isInputFocused, imeVisible) {
+        if (isInputFocused || imeVisible) {
+            delay(80L)
+            runCatching {
+                listState.animateScrollToItem(composerItemIndex)
+                composerBringIntoView.bringIntoView()
+            }
+        }
+    }
+
+    val submitAndHideKeyboard: (String?) -> Unit = { override ->
+        keyboardController?.hide()
+        focusManager.clearFocus()
+        onSubmitCommand(override)
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
             micDenied = false
+            keyboardController?.hide()
+            focusManager.clearFocus()
             onStartVoice()
         } else {
             micDenied = true
@@ -125,9 +166,15 @@ fun CommandScreen(
         runtimeState is AgentRuntimeState.Paused
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        contentPadding = PaddingValues(
+            start = 20.dp,
+            end = 20.dp,
+            top = 18.dp,
+            bottom = if (imeVisible) 24.dp else 18.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(if (imeVisible) 12.dp else 18.dp)
     ) {
         // Minimal header row
         item {
@@ -211,14 +258,14 @@ fun CommandScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = if (liveSteps.isEmpty() && !isRunning) 18.dp else 4.dp),
+                    .padding(vertical = if (imeVisible || liveSteps.isNotEmpty() || isRunning) 2.dp else 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(if (imeVisible) 8.dp else 14.dp)
             ) {
                 MinimalWaveform(
                     active = isRunning || voiceState is VoiceState.Listening,
                     color = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.height(28.dp)
+                    modifier = Modifier.height(if (imeVisible) 20.dp else 28.dp)
                 )
                 Text(
                     text = when {
@@ -277,21 +324,21 @@ fun CommandScreen(
         }
 
         // Clean pill-style command composer
-        item {
+        item(key = "composer") {
             Surface(
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .bringIntoViewRequester(composerBringIntoView)
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(
-                        value = if (voiceState is VoiceState.Listening && voiceState.partialText.isNotBlank()) {
-                            voiceState.partialText
-                        } else commandInput,
+                        value = commandInput,
                         onValueChange = onCommandInputChange,
                         placeholder = {
                             Text(
@@ -302,7 +349,7 @@ fun CommandScreen(
                         minLines = 1,
                         maxLines = 4,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { onSubmitCommand(null) }),
+                        keyboardActions = KeyboardActions(onSend = { submitAndHideKeyboard(null) }),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Color.Transparent,
                             unfocusedBorderColor = Color.Transparent,
@@ -313,6 +360,15 @@ fun CommandScreen(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .onFocusChanged { state ->
+                                isInputFocused = state.isFocused
+                                if (state.isFocused) {
+                                    scope.launch {
+                                        delay(120L)
+                                        runCatching { composerBringIntoView.bringIntoView() }
+                                    }
+                                }
+                            }
                             .testTag("command_input")
                     )
 
@@ -364,6 +420,8 @@ fun CommandScreen(
                             IconButton(
                                 onClick = {
                                     if (listening) onStopVoice() else {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
                                         val granted = ContextCompat.checkSelfPermission(
                                             context,
                                             Manifest.permission.RECORD_AUDIO
@@ -390,7 +448,7 @@ fun CommandScreen(
 
                         if (!isRunning) {
                             IconButton(
-                                onClick = { onSubmitCommand(null) },
+                                onClick = { submitAndHideKeyboard(null) },
                                 enabled = commandInput.isNotBlank(),
                                 colors = IconButtonDefaults.iconButtonColors(
                                     containerColor = MaterialTheme.colorScheme.primary,
@@ -439,7 +497,7 @@ fun CommandScreen(
                     items(routines.take(6), key = { it.id }) { r ->
                         val label = if (preferences.language == AppLanguage.BN) r.titleBn else r.titleEn
                         Surface(
-                            onClick = { onSubmitCommand(r.prompt) },
+                            onClick = { submitAndHideKeyboard(r.prompt) },
                             shape = RoundedCornerShape(999.dp),
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),

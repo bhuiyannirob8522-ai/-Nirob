@@ -17,6 +17,8 @@ import com.example.data.AppLanguage
 import com.example.data.QuickRoutineEntity
 import com.example.data.SessionWithSteps
 import com.example.data.ThemeMode
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -68,8 +70,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showDisclosure = MutableStateFlow(false)
     val showDisclosure: StateFlow<Boolean> = _showDisclosure.asStateFlow()
 
+    private var voiceStartJob: Job? = null
+
     fun updateCommandInput(text: String) {
+        if (voiceHelper.voiceState.value is VoiceState.Listening) {
+            stopVoiceForTyping()
+        }
         _commandInput.value = text
+    }
+
+    fun stopVoiceForTyping() {
+        voiceStartJob?.cancel()
+        voiceStartJob = null
+        if (voiceHelper.voiceState.value !is VoiceState.Idle) {
+            voiceHelper.stop()
+        }
     }
 
     fun updateLogSearch(query: String) {
@@ -81,6 +96,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun submitCommand(overridePrompt: String? = null) {
+        stopVoiceForTyping()
         val text = (overridePrompt ?: _commandInput.value).trim()
         if (text.isEmpty()) return
         if (!serviceConnected.value) {
@@ -144,25 +160,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         getApplication<Application>().startActivity(intent)
     }
 
+    private fun resumeWakeWordIfEnabled() {
+        if (preferences.value.wakeWordEnabled) {
+            WakeWordForegroundService.getInstance()?.resumeAfterCommand()
+        }
+    }
+
     fun startVoiceListening() {
         val locale = preferences.value.speechLocale
         val autoRun = preferences.value.autoRunAfterSpeech
+        voiceStartJob?.cancel()
+        val wakeWasRunning = wakeWordRunning.value
         WakeWordForegroundService.getInstance()?.pauseForActiveCommand()
-        voiceHelper.startListening(localeTag = locale) { transcript ->
-            _commandInput.value = transcript
-            if (autoRun && serviceConnected.value) {
-                container.agentController.startTask(transcript)
-            } else {
-                WakeWordForegroundService.getInstance()?.resumeAfterCommand()
-            }
+        voiceStartJob = viewModelScope.launch {
+            if (wakeWasRunning) delay(180L)
+            voiceHelper.startListening(
+                localeTag = locale,
+                onPartial = { partial -> _commandInput.value = partial },
+                onResult = { transcript ->
+                    _commandInput.value = transcript
+                    if (autoRun && serviceConnected.value) {
+                        container.agentController.startTask(transcript)
+                    } else {
+                        resumeWakeWordIfEnabled()
+                    }
+                },
+                onEnded = { resumeWakeWordIfEnabled() }
+            )
         }
     }
 
     fun stopVoiceListening() {
+        voiceStartJob?.cancel()
+        voiceStartJob = null
         voiceHelper.stop()
-        if (preferences.value.wakeWordEnabled) {
-            WakeWordForegroundService.getInstance()?.resumeAfterCommand()
-        }
+        resumeWakeWordIfEnabled()
     }
 
     fun toggleSpeechLocale() {
@@ -221,6 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        voiceStartJob?.cancel()
         voiceHelper.stop()
         super.onCleared()
     }

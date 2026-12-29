@@ -10,6 +10,8 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -37,8 +39,11 @@ import kotlin.coroutines.resume
 private const val TAG = "PhoneAgentService"
 
 class PhoneAgentAccessibilityService : AccessibilityService() {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var overlayHud: FloatingOverlayHud? = null
     private var panelSpeechRecognizer: SpeechRecognizer? = null
+    private var lastPartialTranscript: String = ""
+    private var pendingStartSpeechRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -57,7 +62,11 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
             onStop = { container.agentController.stopTask() },
             onDismissVoice = {
                 stopPanelSpeech()
-                WakeWordForegroundService.getInstance()?.resumeAfterCommand()
+                resumeWakeWordIfEnabled()
+            },
+            onUserTypingStarted = {
+                // Stop active listening immediately so the recognizer never overwrites typed text.
+                stopPanelSpeech()
             }
         )
         overlayHud = hud
@@ -89,6 +98,15 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
         overlayHud = null
         _isConnected.value = false
         instanceRef = null
+    }
+
+    private fun resumeWakeWordIfEnabled() {
+        val enabled = runCatching {
+            AppContainer.getInstance(applicationContext).currentPreferences.wakeWordEnabled
+        }.getOrDefault(false)
+        if (enabled) {
+            WakeWordForegroundService.getInstance()?.resumeAfterCommand()
+        }
     }
 
     fun applyPreferences(prefs: AgentPreferences) {
@@ -129,15 +147,21 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
      */
     fun openSiriVoicePanel() {
         triggerHaptic()
+        lastPartialTranscript = ""
         WakeWordForegroundService.getInstance()?.pauseForActiveCommand()
+        stopPanelSpeech()
         overlayHud?.showVoiceListeningPanel("")
-        startPanelSpeech()
+        // Slight delay gives Android's audio stack time to release the wake-word mic cleanly.
+        val r = Runnable { startPanelSpeech() }
+        pendingStartSpeechRunnable = r
+        mainHandler.postDelayed(r, 180L)
     }
 
     private fun startPanelSpeech() {
+        pendingStartSpeechRunnable = null
         stopPanelSpeech()
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            overlayHud?.updateVoiceTranscript("", "Type your command below")
+            overlayHud?.updateVoiceStatus("Type your command below")
             return
         }
         val container = AppContainer.getInstance(applicationContext)
@@ -149,18 +173,24 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
             panelSpeechRecognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    overlayHud?.updateVoiceTranscript("", "Listening…")
+                    overlayHud?.updateVoiceStatus("Listening…")
                 }
 
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    overlayHud?.updateVoiceTranscript("", "Got it…")
+                    // Preserve whatever transcript was already captured instead of clearing it.
+                    overlayHud?.updateVoiceStatus("Got it…")
                 }
 
                 override fun onError(error: Int) {
-                    overlayHud?.updateVoiceTranscript("", "Tap Send or speak again")
+                    stopPanelSpeech()
+                    if (lastPartialTranscript.isNotBlank()) {
+                        overlayHud?.updateVoiceStatus("Tap Send to run")
+                    } else {
+                        overlayHud?.updateVoiceStatus("Type a command or tap Nirob again")
+                    }
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -169,6 +199,7 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
                         ?.firstOrNull()
                         .orEmpty()
                     if (text.isNotBlank()) {
+                        lastPartialTranscript = text
                         overlayHud?.updateVoiceTranscript(text, "Listening…")
                     }
                 }
@@ -179,8 +210,10 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
                         ?.firstOrNull()
                         ?.trim()
                         .orEmpty()
+                        .ifBlank { lastPartialTranscript.trim() }
                     stopPanelSpeech()
                     if (text.isNotEmpty()) {
+                        lastPartialTranscript = text
                         if (autoRun) {
                             overlayHud?.showInlineStart(text)
                             container.agentController.startTask(text)
@@ -188,7 +221,8 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
                             overlayHud?.updateVoiceTranscript(text, "Tap Send to start")
                         }
                     } else {
-                        WakeWordForegroundService.getInstance()?.resumeAfterCommand()
+                        overlayHud?.updateVoiceStatus("Tap Send or type below")
+                        resumeWakeWordIfEnabled()
                     }
                 }
 
@@ -200,17 +234,28 @@ class PhoneAgentAccessibilityService : AccessibilityService() {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1_200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_600L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
             }
             sr.startListening(intent)
+        }.onFailure {
+            stopPanelSpeech()
+            overlayHud?.updateVoiceStatus("Type your command below")
         }
     }
 
     private fun stopPanelSpeech() {
-        runCatching {
-            panelSpeechRecognizer?.stopListening()
-            panelSpeechRecognizer?.destroy()
-        }
+        pendingStartSpeechRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStartSpeechRunnable = null
+        val sr = panelSpeechRecognizer
         panelSpeechRecognizer = null
+        if (sr != null) {
+            runCatching {
+                sr.cancel()
+                sr.destroy()
+            }
+        }
     }
 
     suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot {

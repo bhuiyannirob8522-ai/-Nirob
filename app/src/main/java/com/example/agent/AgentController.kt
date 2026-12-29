@@ -12,6 +12,7 @@ import com.example.data.AgentStepLog
 import com.example.data.AppLanguage
 import com.example.data.PreferencesRepository
 import com.example.data.TaskStatus
+import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -183,6 +184,13 @@ class AgentController(
                         maxSteps = maxSteps,
                         previewText = "Working…"
                     )
+
+                    if (FirebaseApp.getApps(context).isEmpty()) {
+                        FirebaseApp.initializeApp(context)
+                            ?: throw IllegalStateException(
+                                "Firebase is not configured in this APK (missing app/google-services.json during build). Rebuild with the GOOGLE_SERVICES_JSON GitHub secret."
+                            )
+                    }
 
                     val planned = geminiEngine.planNextAction(
                         goal = command,
