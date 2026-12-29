@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -30,7 +30,6 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-          # Pre-populate standard Android SDK license hashes so Gradle/sdkmanager never stalls
           mkdir -p "$SDK_ROOT/licenses"
           printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_ROOT/licenses/android-sdk-license"
           printf "\n84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_ROOT/licenses/android-sdk-preview-license"
@@ -68,10 +67,25 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
+      - name: Rename APK for Release
+        run: |
+          mkdir -p release-apk
+          cp app/build/outputs/apk/debug/*.apk "release-apk/Nirob-build-${GITHUB_RUN_NUMBER}.apk"
+
       - name: Upload Nirob APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Nirob-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: release-apk/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Nirob v1.0 (Build ${{ github.run_number }})
+          body: Automated Android APK build for Nirob.
+          files: release-apk/*.apk
+          make_latest: true
