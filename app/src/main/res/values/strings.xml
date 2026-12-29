@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Nirob</string>
+    <string name="accessibility_service_label">Nirob Assistant</string>
+    <string name="accessibility_service_description">Allows Nirob to read screen controls and perform taps, typing, scrolling, and navigation when you run a command.</string>
+    <string name="cd_voice_input">Voice input</string>
+    <string name="cd_send_command">Send command</string>
+    <string name="cd_stop_task">Stop task</string>
+</resources>

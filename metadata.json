@@ -1,0 +1,6 @@
+{
+  "name": "Nirob",
+  "description": "Fast minimal bilingual phone assistant with Hey Nirob wake-word activation, Siri-style floating voice panel, local instant shortcuts, and autonomous Gemini control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
